@@ -12,8 +12,8 @@
 //! harness other than `--from`.
 //!
 //! Local model servers are only a recommendation: when a free, delegation-enabled Local profile
-//! that its headroom probe does not read as busy (`low`)
-//! has a model of the task's tier with every required tag, the result's `free_local` names it with
+//! that its headroom probe does not read as busy (`low`) has a model of the task's tier with every
+//! required tag, the result's `free_local` names it with
 //! `via: "agent-terminal cross_agent_spawn"` (the only thing that can run it), and `selected` stays
 //! the best model this CLI can launch. `null` when none fits.
 

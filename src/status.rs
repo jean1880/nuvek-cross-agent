@@ -32,6 +32,8 @@ pub const MAX_INPUT_BYTES: u64 = 4 << 20;
 pub const LOCAL: &str = "local";
 /// Two agent-terminal account TTLs: older usage readings are not trusted.
 pub const STALE_AFTER_S: u64 = 20 * 60;
+/// How far into the future a probe reading's timestamp may be (clock skew) and still count.
+const FUTURE_SKEW_S: u64 = 5 * 60;
 const LOW: f64 = 0.80;
 const EXHAUSTED: f64 = 0.98;
 
@@ -346,6 +348,8 @@ fn local_profiles(
 /// `low_below`. A reading under the threshold is `low` (load 1.0), at or over it `ok` (load 0.0).
 /// Anything else (no file, no entry, a stale or failed reading) is `unknown` and null, never
 /// `ok`. The `probe` block says what was read; null without a probe.
+///
+/// The threshold is the entry's `low_below`, the one the reading was judged against.
 fn local_headroom(
     p: &Value,
     id: &str,
@@ -370,9 +374,14 @@ fn local_headroom(
         _ => (false, None),
     };
     let field = |k: &str| entry.and_then(|e| e.get(k));
+    // A reading stamped well into the future (a clock jump, a garbled file) is not fresh.
     let age = field("read_at")
         .and_then(Value::as_u64)
+        .filter(|r| *r <= now.saturating_add(FUTURE_SKEW_S))
         .map(|r| now.saturating_sub(r));
+    let failed = field("probe_failed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let value = field("value")
         .and_then(Value::as_f64)
         .filter(|v| v.is_finite());
@@ -383,9 +392,10 @@ fn local_headroom(
         "age_s": age,
         "value": value,
         "low_below": low_below,
-        "probe_failed": field("probe_failed").and_then(Value::as_bool).unwrap_or(false),
+        "probe_failed": failed,
     });
-    let fresh = file_fresh && age.is_some_and(|a| a <= STALE_AFTER_S);
+    // A failed probe never counts, even when the entry still carries an earlier value.
+    let fresh = file_fresh && !failed && age.is_some_and(|a| a <= STALE_AFTER_S);
     match (fresh, value, low_below) {
         (true, Some(v), Some(low)) if v < low => ("low", json!(1.0), probe),
         (true, Some(_), Some(_)) => ("ok", json!(0.0), probe),
@@ -1362,6 +1372,8 @@ mod tests {
                 prof("stale", "ollama", true),
                 prof("absent", "ollama", true),
                 prof("failed", "ollama", true),
+                prof("failed-kept", "ollama", true),
+                prof("future", "ollama", true),
                 prof("gw", "litellm", true),
                 prof("plain", "ollama", false),
             ]}),
@@ -1377,6 +1389,9 @@ mod tests {
                 "idle": entry(json!(8192.0), json!(now), false),
                 "stale": entry(json!(8192.0), json!(now - STALE_AFTER_S - 1), false),
                 "failed": entry(Value::Null, Value::Null, true),
+                // An earlier value kept beside a failed probe, and a reading from the future.
+                "failed-kept": entry(json!(8192.0), json!(now), true),
+                "future": entry(json!(8192.0), json!(now + 3600), false),
                 "gw": entry(json!(8192.0), json!(now), false),
             }})
         };
@@ -1393,7 +1408,7 @@ mod tests {
             (json!("ok"), json!(0.0)),
             "metered, but probed"
         );
-        for id in ["stale", "absent", "failed"] {
+        for id in ["stale", "absent", "failed", "failed-kept", "future"] {
             assert_eq!(state(id), (json!("unknown"), Value::Null), "{id}");
         }
         assert_eq!(
