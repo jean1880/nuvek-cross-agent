@@ -38,7 +38,8 @@ cross-agent select --tag code --tier deep --from claude
   must then be a catalogue id that offers that effort (see `status`).
 - **`status`** reads its input files and spawns nothing: it lists each harness's models with their
   tags, tier and `--model` value, and its subscription headroom, plus your Local model servers
-  (`drivers.local.profiles` in `--json`) with their cost. See
+  (`drivers.local.profiles` in `--json`) with their cost, and the headroom their probe reads when
+  one is set (a busy server is `low`). See
   [Local model servers](configuration.md#local-model-servers-and-your-own-tags).
 - **`select`** filters and ranks those models for a task: the tier must match, every `--tag` must be
   present, the model must offer the effort, and a harness with `low` or `exhausted` headroom is

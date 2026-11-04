@@ -8,7 +8,10 @@
 //! profile by provider kind and address). A profile is `free` unless it says otherwise
 //! (`free_to_run`) or its provider kind is metered (`litellm`, `openai_compatible`, anything
 //! unknown); a free one reports headroom `ok`, load 0.0, a metered one `unknown` and null (there
-//! are no vendor windows to read). Every vendor driver reports `cost: "metered"`.
+//! are no vendor windows to read). A profile with a headroom probe (`headroom_probe`) reports
+//! what agent-terminal last read from it instead (`usage.json`'s `local.<profile id>`): `low`
+//! and load 1.0 while the server is busy, `ok` and 0.0 otherwise, and `unknown` and null when
+//! that reading is missing or stale. Every vendor driver reports `cost: "metered"`.
 //!
 //! Tags come from two layers read here, user over file: the user's own `model-tags.user.json`
 //! (path overridable with `user_model_tags_path` in `config.json`) and the shared
@@ -314,7 +317,13 @@ fn local_catalogue<'a>(cat: &'a Loaded, provider: &Value) -> &'a [Value] {
 }
 
 /// `drivers.local`: the enabled Local server profiles, in file order.
-fn local_profiles(config: &Loaded, cat: &Loaded, layers: Layers<'_>) -> Value {
+fn local_profiles(
+    config: &Loaded,
+    cat: &Loaded,
+    usage: &Loaded,
+    layers: Layers<'_>,
+    now: u64,
+) -> Value {
     let profiles: Vec<Value> = match config {
         Loaded::Ok(c) => c
             .get("profiles")
@@ -323,16 +332,77 @@ fn local_profiles(config: &Loaded, cat: &Loaded, layers: Layers<'_>) -> Value {
             .flatten()
             .filter(|p| p.get("driver").and_then(Value::as_str) == Some(LOCAL))
             .filter(|p| p.get("disabled").and_then(Value::as_bool) != Some(true))
-            .filter_map(|p| local_profile(p, cat, layers))
+            .filter_map(|p| local_profile(p, cat, usage, layers, now))
             .collect(),
         _ => Vec::new(),
     };
     json!({ "profiles": profiles })
 }
 
-fn local_profile(p: &Value, cat: &Loaded, layers: Layers<'_>) -> Option<Value> {
+/// A Local server's headroom: from its headroom probe when it has one (`headroom_probe` in its
+/// profile), else from its cost alone (`ok` and load 0.0 when free, `unknown` and null when
+/// metered). With a probe, only a fresh reading counts: agent-terminal's `usage.json` written
+/// within [`STALE_AFTER_S`], a `local.<id>` entry read within it too, and a finite `value` and
+/// `low_below`. A reading under the threshold is `low` (load 1.0), at or over it `ok` (load 0.0).
+/// Anything else (no file, no entry, a stale or failed reading) is `unknown` and null, never
+/// `ok`. The `probe` block says what was read; null without a probe.
+fn local_headroom(
+    p: &Value,
+    id: &str,
+    free: bool,
+    usage: &Loaded,
+    now: u64,
+) -> (&'static str, Value, Value) {
+    if p.get("headroom_probe").is_none_or(Value::is_null) {
+        return if free {
+            ("ok", json!(0.0), Value::Null)
+        } else {
+            ("unknown", Value::Null, Value::Null)
+        };
+    }
+    let (file_fresh, entry) = match usage {
+        Loaded::Ok(u) => (
+            u.get("written_at")
+                .and_then(Value::as_u64)
+                .is_some_and(|w| now.saturating_sub(w) <= STALE_AFTER_S),
+            u.get(LOCAL).and_then(|l| l.get(id)),
+        ),
+        _ => (false, None),
+    };
+    let field = |k: &str| entry.and_then(|e| e.get(k));
+    let age = field("read_at")
+        .and_then(Value::as_u64)
+        .map(|r| now.saturating_sub(r));
+    let value = field("value")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite());
+    let low_below = field("low_below")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite());
+    let probe = json!({
+        "age_s": age,
+        "value": value,
+        "low_below": low_below,
+        "probe_failed": field("probe_failed").and_then(Value::as_bool).unwrap_or(false),
+    });
+    let fresh = file_fresh && age.is_some_and(|a| a <= STALE_AFTER_S);
+    match (fresh, value, low_below) {
+        (true, Some(v), Some(low)) if v < low => ("low", json!(1.0), probe),
+        (true, Some(_), Some(_)) => ("ok", json!(0.0), probe),
+        _ => ("unknown", Value::Null, probe),
+    }
+}
+
+fn local_profile(
+    p: &Value,
+    cat: &Loaded,
+    usage: &Loaded,
+    layers: Layers<'_>,
+    now: u64,
+) -> Option<Value> {
     let id = p.get("id").and_then(Value::as_str)?;
     let free = profile_is_free(p);
+    let (headroom, load, probe) = local_headroom(p, id, free, usage, now);
     let provider = p.get("provider").cloned().unwrap_or(Value::Null);
     let models: Vec<Value> = local_catalogue(cat, &provider)
         .iter()
@@ -356,8 +426,9 @@ fn local_profile(p: &Value, cat: &Loaded, layers: Layers<'_>) -> Option<Value> {
             .get("available_for_delegation")
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        "headroom": if free { "ok" } else { "unknown" },
-        "load": if free { json!(0.0) } else { Value::Null },
+        "headroom": headroom,
+        "load": load,
+        "probe": probe,
         "models": models,
     }))
 }
@@ -555,7 +626,10 @@ pub fn build_with(
                    "usage": usage_block, "models": models}),
         );
     }
-    drivers.insert(LOCAL.into(), local_profiles(&extra.config, cat, layers));
+    drivers.insert(
+        LOCAL.into(),
+        local_profiles(&extra.config, cat, usage, layers, now),
+    );
     let spread = spread_order(&loads);
     json!({
         "snapshot_at": now,
@@ -787,6 +861,23 @@ pub fn render_table(s: &Value) -> String {
                     .map_or("?".to_string(), |u| format!("{:.0}%", u * 100.0))
             ),
         );
+        if let Some(probe) = p["probe"].as_object() {
+            let number = |k: &str| probe.get(k).and_then(Value::as_f64);
+            let reading = match (number("value"), number("low_below")) {
+                (Some(v), Some(low)) => format!("{v} (low below {low})"),
+                _ => "no reading".to_string(),
+            };
+            let age = probe
+                .get("age_s")
+                .and_then(Value::as_u64)
+                .map_or(String::new(), |a| format!(", read {a}s ago"));
+            let failed = if probe.get("probe_failed") == Some(&json!(true)) {
+                ", last probe failed"
+            } else {
+                ""
+            };
+            line(&mut out, format!("    probe: {reading}{age}{failed}"));
+        }
         for m in p["models"].as_array().into_iter().flatten() {
             let tags: Vec<&str> = m["tags"]
                 .as_array()
@@ -1243,6 +1334,104 @@ mod tests {
             "{table}"
         );
         assert!(table.contains("Server pc [pc]  cost: metered"), "{table}");
+        assert!(pa["probe"].is_null(), "no probe configured");
+        assert!(!table.contains("probe:"), "{table}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A Local server with a headroom probe reports agent-terminal's fresh reading of it, and
+    /// `unknown` when that reading is missing, failed or stale; one without a probe keeps the
+    /// cost rule.
+    #[test]
+    fn a_probed_local_server_reports_its_fresh_reading_and_unknown_otherwise() {
+        let (d, dirs) = local_fixture("local-probe");
+        let prof = |id: &str, kind: &str, probed: bool| {
+            let mut p = json!({"id": id, "name": format!("Server {id}"), "driver": "local",
+                "available_for_delegation": true,
+                "provider": {"kind": kind, "base_url": format!("http://{id}.example")}});
+            if probed {
+                p["headroom_probe"] = json!({"argv": ["probe-free"], "low_below": 4096});
+            }
+            p
+        };
+        put(
+            &dirs.app_config(),
+            json!({"profiles": [
+                prof("busy", "ollama", true),
+                prof("idle", "ollama", true),
+                prof("stale", "ollama", true),
+                prof("absent", "ollama", true),
+                prof("failed", "ollama", true),
+                prof("gw", "litellm", true),
+                prof("plain", "ollama", false),
+            ]}),
+        );
+        let now = now_s();
+        let entry = |value: Value, read_at: Value, failed: bool| {
+            json!({"headroom": "ok", "load": 0.0, "value": value, "low_below": 4096.0,
+                   "read_at": read_at, "probe_failed": failed})
+        };
+        let usage = |written_at: u64| {
+            json!({"version": 1, "written_at": written_at, "agents": {}, "local": {
+                "busy": entry(json!(512.0), json!(now - 5), false),
+                "idle": entry(json!(8192.0), json!(now), false),
+                "stale": entry(json!(8192.0), json!(now - STALE_AFTER_S - 1), false),
+                "failed": entry(Value::Null, Value::Null, true),
+                "gw": entry(json!(8192.0), json!(now), false),
+            }})
+        };
+        put(&dirs.usage(), usage(now));
+        let s = snapshot(&dirs);
+        let state = |id: &str| {
+            let p = profile(&s, id);
+            (p["headroom"].clone(), p["load"].clone())
+        };
+        assert_eq!(state("busy"), (json!("low"), json!(1.0)));
+        assert_eq!(state("idle"), (json!("ok"), json!(0.0)));
+        assert_eq!(
+            state("gw"),
+            (json!("ok"), json!(0.0)),
+            "metered, but probed"
+        );
+        for id in ["stale", "absent", "failed"] {
+            assert_eq!(state(id), (json!("unknown"), Value::Null), "{id}");
+        }
+        assert_eq!(
+            state("plain"),
+            (json!("ok"), json!(0.0)),
+            "no probe: free is ok"
+        );
+        assert!(profile(&s, "plain")["probe"].is_null());
+        let busy = &profile(&s, "busy")["probe"];
+        assert_eq!(busy["value"], 512.0);
+        assert_eq!(busy["low_below"], 4096.0);
+        assert_eq!(profile(&s, "failed")["probe"]["probe_failed"], true);
+        let table = render_table(&s);
+        assert!(
+            table.contains(
+                "Server busy [busy]  cost: free  delegation: yes  headroom: low  load: 100%"
+            ),
+            "{table}"
+        );
+        assert!(
+            table.contains("    probe: 512 (low below 4096), read "),
+            "{table}"
+        );
+        assert!(
+            table.contains("    probe: no reading, last probe failed"),
+            "{table}"
+        );
+
+        // A stale file, or none: every probed server is unknown, the unprobed one unchanged.
+        put(&dirs.usage(), usage(now - STALE_AFTER_S - 1));
+        let s = snapshot(&dirs);
+        assert_eq!(profile(&s, "idle")["headroom"], "unknown");
+        assert_eq!(profile(&s, "plain")["headroom"], "ok");
+        std::fs::remove_file(dirs.usage()).unwrap();
+        let s = snapshot(&dirs);
+        assert_eq!(profile(&s, "idle")["headroom"], "unknown");
+        assert!(profile(&s, "idle")["load"].is_null());
+        assert_eq!(profile(&s, "plain")["headroom"], "ok");
         let _ = std::fs::remove_dir_all(&d);
     }
 

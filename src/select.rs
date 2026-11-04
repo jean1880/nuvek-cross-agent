@@ -12,6 +12,7 @@
 //! harness other than `--from`.
 //!
 //! Local model servers are only a recommendation: when a free, delegation-enabled Local profile
+//! that its headroom probe does not read as busy (`low`)
 //! has a model of the task's tier with every required tag, the result's `free_local` names it with
 //! `via: "agent-terminal cross_agent_spawn"` (the only thing that can run it), and `selected` stays
 //! the best model this CLI can launch. `null` when none fits.
@@ -140,6 +141,10 @@ fn free_local(s: &Value, req: &Request) -> Value {
         .flatten()
     {
         if p["cost"] != "free" || p["available_for_delegation"] != true {
+            continue;
+        }
+        // A server its headroom probe reads as busy is passed over, as a full harness is.
+        if matches!(p["headroom"].as_str(), Some("low" | "exhausted")) {
             continue;
         }
         for m in p["models"].as_array().into_iter().flatten() {
@@ -742,6 +747,47 @@ mod tests {
         ]);
         let r = select(&plain, &req(&["code"], "deep", None, None)).unwrap();
         assert!(r["free_local"].is_null());
+    }
+
+    /// A free server its headroom probe reads as busy is not recommended; one whose reading is
+    /// unknown still is, as an unknown harness still qualifies.
+    #[test]
+    fn a_busy_local_server_is_passed_over() {
+        let probed = |id: &str, headroom: &str, model: &str| {
+            let mut p = local_profile(
+                id,
+                "free",
+                true,
+                vec![local_model(model, "deep", &["code"])],
+            );
+            p["headroom"] = json!(headroom);
+            p
+        };
+        let s = with_local(
+            doc([
+                ("claude", "ok", Some(0.1), vec![deep("opus")]),
+                ("agy", "ok", Some(0.2), vec![]),
+                ("codex", "ok", Some(0.3), vec![]),
+            ]),
+            vec![probed("busy", "low", "a"), probed("unread", "unknown", "b")],
+        );
+        let r = select(&s, &req(&["code"], "deep", None, None)).unwrap();
+        assert_eq!(r["free_local"]["profile_id"], "unread");
+        assert_eq!(r["selected"]["driver"], "claude");
+        let only_busy = with_local(
+            doc([
+                ("claude", "ok", Some(0.1), vec![deep("opus")]),
+                ("agy", "ok", Some(0.2), vec![]),
+                ("codex", "ok", Some(0.3), vec![]),
+            ]),
+            vec![probed("busy", "low", "a")],
+        );
+        let r = select(&only_busy, &req(&["code"], "deep", None, None)).unwrap();
+        assert!(r["free_local"].is_null());
+        assert_eq!(
+            r["selected"]["driver"], "claude",
+            "work goes to a cloud agent"
+        );
     }
 
     #[test]

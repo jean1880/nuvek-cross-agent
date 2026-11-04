@@ -78,8 +78,27 @@ is metered. A `free` profile reports `headroom: "ok"` and `load: 0.0`; a `metere
 driver reports `cost: "metered"`. The `local` entry is not part of `spread_order`, and
 `cross-agent claude|agy|codex` never dispatch to it.
 
+A profile with a `headroom_probe` (set in Agent Terminal: a command printing one number, such as a
+GPU's free memory, and the `low_below` threshold under which the server is busy) reports what Agent
+Terminal last read from it instead of its cost rule, from `usage.json`'s `local` object, keyed by
+profile `id`:
+
+```json
+"local": {
+  "p-0123456789abcdef": {"headroom": "low", "load": 1.0, "value": 512.0, "low_below": 4096.0,
+                         "read_at": 1800000000, "probe_failed": false}
+}
+```
+
+A `value` under `low_below` is `headroom: "low"` and `load: 1.0`; at or over it, `"ok"` and `0.0`.
+The reading counts only when `usage.json` was written within 20 minutes and the entry's `read_at` is
+within 20 minutes too; otherwise (no file, no entry, no value, a stale reading) the profile reports
+`"unknown"` and `null`, never `"ok"`. Each such profile also carries `probe` (`age_s`, `value`,
+`low_below`, `probe_failed`; `null` without a probe), and the table prints a `probe:` line under it.
+
 `select --json` adds `free_local` (`null` when nothing fits): the first model of a `free` profile
-that has `available_for_delegation` set, whose tier equals `--tier` and that carries every `--tag`.
+that has `available_for_delegation` set and whose headroom is not `low` (its probe reads it as
+busy), whose tier equals `--tier` and that carries every `--tag`.
 It carries `via: "agent-terminal cross_agent_spawn"`, because only Agent Terminal can run a Local
 model. `selected` and `ranked` are unchanged, and an explicit `--effort` gives no `free_local`
 (Local models have no effort control).
