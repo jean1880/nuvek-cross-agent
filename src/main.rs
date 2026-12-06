@@ -375,7 +375,7 @@ fn codex_exec_args(prompt: &str, _agent: Option<&str>, model: Option<&str>) -> V
     args
 }
 
-/// agy only accepts its display names ("Gemini 3.8 Flash (High)"), not `flash`/`pro`. The aliases
+/// agy only accepts its display names ("Gemini 4 Neon (High)"), not `flash`/`pro`. The aliases
 /// resolve through `CROSS_AGENT_AGY_FLASH` and `CROSS_AGENT_AGY_PRO`, so a model refresh is an
 /// environment change, not a rebuild; anything that is not an alias passes through unchanged.
 /// The built-in defaults name display names that may be retired: check `agy models` and override
@@ -391,8 +391,8 @@ fn resolve_agy_model(model: &str) -> String {
 /// The catalogue is read only when the value is not an alias.
 fn resolve_agy_model_in(model: &str, catalogue: impl FnOnce() -> status::Loaded) -> String {
     match model.trim().to_lowercase().as_str() {
-        "flash" => nuvek_core::env::env_or("CROSS_AGENT_AGY_FLASH", "Gemini 3.8 Flash (High)"),
-        "pro" => nuvek_core::env::env_or("CROSS_AGENT_AGY_PRO", "Gemini 3.8 Flash (High)"),
+        "flash" => nuvek_core::env::env_or("CROSS_AGENT_AGY_FLASH", "Gemini 4 Hydrogen (Medium)"),
+        "pro" => nuvek_core::env::env_or("CROSS_AGENT_AGY_PRO", "Gemini 4 Neon (High)"),
         _ => status::agy_display_for_id(&catalogue(), model).unwrap_or_else(|| model.to_string()),
     }
 }
@@ -1094,7 +1094,12 @@ mod tests {
         // live catalogue: a fixture stands in for it.
         let none = || status::Loaded::Missing;
         assert!(resolve_agy_model_in("pro", none).starts_with("Gemini"));
-        assert!(resolve_agy_model_in("FLASH", none).contains("Flash"));
+        assert_ne!(
+            resolve_agy_model_in("pro", none),
+            resolve_agy_model_in("flash", none),
+            "pro and flash must name different tiers"
+        );
+        assert!(resolve_agy_model_in("FLASH", none).contains("Hydrogen"));
         assert_eq!(
             resolve_agy_model_in("Gemini 3.6 Flash (Low)", none),
             "Gemini 3.6 Flash (Low)"
@@ -1113,7 +1118,9 @@ mod tests {
             "Claude Opus 5.5 (Thinking)"
         );
         // An alias never reads the catalogue.
-        assert!(resolve_agy_model_in("flash", || unreachable!("catalogue read")).contains("Flash"));
+        assert!(
+            resolve_agy_model_in("flash", || unreachable!("catalogue read")).contains("Hydrogen")
+        );
         assert_eq!(
             resolve_agy_model_in("Gemini 3.6 Flash (Low)", cat),
             "Gemini 3.6 Flash (Low)"
