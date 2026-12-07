@@ -434,9 +434,9 @@ dependencies = [
 
 [[package]]
 name = "nuvek-core"
-version = "1.0.2"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f05d757a895568f673f340d9a5868b19284358f4454729d8b6ae5b48a4a4d571"
+checksum = "a5851c339a870feec96ab38299b7229971080c2f865520d4a20fc7bd442477a0"
 dependencies = [
  "anyhow",
  "base64",
